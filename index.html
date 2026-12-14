@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>TON 618 — lensed accretion disk (schematic)</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden;
+            font:13px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace;color:#cfe3ff}
+  canvas{display:block;width:100vw;height:100vh}
+  #hud{position:fixed;left:14px;bottom:14px;padding:10px 14px;border-radius:8px;
+       background:rgba(8,14,28,.62);border:1px solid rgba(120,170,255,.22);
+       backdrop-filter:blur(6px);max-width:min(46ch,80vw)}
+  #hud b{color:#fff} #hud .k{color:#7fa6d8}
+  #err{position:fixed;inset:0;display:none;place-items:center;padding:2em;color:#f88;
+       white-space:pre-wrap}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hud">
+  <b>TON 618</b> — schematic lensed accretion disk<br>
+  <span class="k">M</span> ≈ 6.6×10¹⁰ M☉ · <span class="k">r<sub>s</sub></span> ≈ 1,300 AU<br>
+  <span class="k">drag</span> orbit · <span class="k">scroll</span> zoom<br>
+  <span class="k">note:</span> thin-disk Schwarzschild model, not a real image
+</div>
+<div id="err"></div>
+
+<script id="vs" type="x-shader/x-vertex">
+attribute vec2 aPos;
+void main(){ gl_Position = vec4(aPos, 0.0, 1.0); }
+</script>
+
+<script id="fs" type="x-shader/x-fragment">
+precision highp float;
+
+uniform vec2  uRes;
+uniform float uTime;
+uniform vec3  uCamPos;
+uniform vec3  uCamRight;
+uniform vec3  uCamUp;
+uniform vec3  uCamFwd;
+uniform float uFocal;
+uniform float uDiskIn;
+uniform float uDiskOut;
+uniform float uTemp;
+uniform float uBeaming;
+uniform float uBright;
+uniform float uExposure;
+uniform float uEscape;
+
+const float RS = 1.0;          // Schwarzschild radius = 1 scene unit
+
+// ---------- hashing / noise ----------
+float hash13(vec3 p){
+  p = fract(p * 0.1031);
+  p += dot(p, p.yzx + 33.33);
+  return fract((p.x + p.y) * p.z);
+}
+
+float vnoise(vec3 p){
+  vec3 i = floor(p);
+  vec3 f = fract(p);
+  f = f*f*(3.0 - 2.0*f);
+  float n000 = hash13(i + vec3(0.0,0.0,0.0));
+  float n100 = hash13(i + vec3(1.0,0.0,0.0));
+  float n010 = hash13(i + vec3(0.0,1.0,0.0));
+  float n110 = hash13(i + vec3(1.0,1.0,0.0));
+  float n001 = hash13(i + vec3(0.0,0.0,1.0));
+  float n101 = hash13(i + vec3(1.0,0.0,1.0));
+  float n011 = hash13(i + vec3(0.0,1.0,1.0));
+  float n111 = hash13(i + vec3(1.0,1.0,1.0));
+  float nx00 = mix(n000, n100, f.x);
+  float nx10 = mix(n010, n110, f.x);
+  float nx01 = mix(n001, n101, f.x);
+  float nx11 = mix(n011, n111, f.x);
+  return mix(mix(nx00, nx10, f.y), mix(nx01, nx11, f.y), f.z);
+}
+
+// ---------- colour of a blackbody (approx. ramp, T in kelvin) ----------
+vec3 blackbody(float T){
+  float x = clamp((T - 1500.0) / 38500.0, 0.0, 1.0);
+  vec3 c = mix(vec3(1.00, 0.22, 0.02), vec3(1.00, 0.55, 0.18), smoothstep(0.00, 0.22, x));
+  c = mix(c, vec3(1.00, 0.86, 0.62), smoothstep(0.22, 0.48, x));
+  c = mix(c, vec3(0.92, 0.95, 1.00), smoothstep(0.48, 0.78, x));
+  c = mix(c, vec3(0.66, 0.80, 1.00), smoothstep(0.78, 1.00, x));
+  return c;
+}
+
+// ---------- background sky, sampled by the escaped ray direction ----------
+vec3 stars(vec3 d){
+  vec3 col = vec3(0.0);
+  for(int k = 0; k < 3; k++){
+    float sc = 40.0 * pow(2.2, float(k));
+    vec3 p = d * sc;
+    vec3 id = floor(p);
+    float h = hash13(id + float(k) * 17.0);
+    if(h > 0.975){
+      vec3 f = fract(p) - 0.5;
+      float b = smoothstep(0.20, 0.0, length(f));
+      float mag = pow(hash13(id + 5.0), 2.0);
+      vec3 tint = mix(vec3(1.0,0.78,0.58), vec3(0.72,0.85,1.0), hash13(id + 9.0));
+      col += tint * b * (0.25 + 1.75 * mag) / (1.0 + float(k));
+    }
+  }
+  return col;
+}
+
+// ---------- emission from one disk crossing ----------
+vec4 diskSample(vec3 hit, vec3 photonDir){
+  float r = length(hit.xz);
+  if(r < uDiskIn || r > uDiskOut) return vec4(0.0);
+
+  // circular-orbit speed, c = 1, GM = RS/2
+  float beta = sqrt(0.5 / r);
+  vec3 tangent = normalize(vec3(-hit.z, 0.0, hit.x));   // prograde
+  vec3 betaVec = tangent * beta;
+
+  vec3 nObs = -normalize(photonDir);                    // emitter -> observer
+  float gamma = inversesqrt(max(1.0 - beta * beta, 1e-4));
+  float dop  = 1.0 / (gamma * (1.0 - dot(betaVec, nObs)));   // Doppler factor
+  float grav = sqrt(max(1.0 - RS / r, 1e-4));                // gravitational redshift
+  float g = dop * grav;                                      // observed / emitted
+
+  // thin-disk temperature profile T ~ r^(-3/4), colour-shifted by g
+  float T = uTemp * pow(uDiskIn / r, 0.75) * g;
+  vec3 col = blackbody(T);
+
+  // surface brightness ~ r^(-3), beamed by g^n
+  float I = pow(uDiskIn / r, 2.5) * uBright;
+  I *= pow(g, uBeaming);
+
+  // spiral turbulence so the disk isn't a smooth ring
+  float phi = atan(hit.z, hit.x);
+  float spiral = phi * 3.0 - log(r) * 6.0 + uTime * 0.35;
+  I *= 0.55 + 0.75 * vnoise(vec3(cos(spiral) * 2.0, sin(spiral) * 2.0, r * 0.9));
+
+  float edge = smoothstep(uDiskIn, uDiskIn * 1.08, r)
+             * (1.0 - smoothstep(uDiskOut * 0.85, uDiskOut, r));
+
+  return vec4(col * I * edge, 0.6 * edge);
+}
+
+// ---------- null geodesic integration ----------
+vec3 trace(vec3 ro, vec3 rd, out float ringGlow){
+  vec3 p = ro;
+  vec3 v = rd;
+  vec3 hv = cross(p, v);
+  float h2 = dot(hv, hv);          // conserved angular momentum squared
+
+  vec3 col = vec3(0.0);
+  float trans = 1.0;
+  bool captured = false;
+  float minR = length(p);
+
+  for(int i = 0; i < 400; i++){
+    float r2 = dot(p, p);
+    float r = sqrt(r2);
+    minR = min(minR, r);
+
+    if(r < RS){ captured = true; break; }
+    if(r > uEscape && dot(p, v) > 0.0) break;
+
+    float dt = clamp(0.02 * r, 0.005, 1.0);
+
+    // Schwarzschild null geodesic in Cartesian form: a = -1.5 h^2 r / r^5
+    vec3 acc = -1.5 * h2 * p / (r2 * r2 * r);
+
+    vec3 pPrev = p;
+    v += acc * dt;
+    p += v * dt;
+
+    // did we cross the equatorial plane between pPrev and p?
+    if(pPrev.y * p.y < 0.0){
+      float t = pPrev.y / (pPrev.y - p.y);
+      vec3 hit = mix(pPrev, p, t);
+      vec4 s = diskSample(hit, v);
+      if(s.a > 0.0){
+        col += trans * s.rgb;
+        trans *= (1.0 - s.a);
+        if(trans < 0.01) break;
+      }
+    }
+  }
+
+  if(!captured) col += trans * stars(normalize(v));
+
+  // faint photon-ring glow: rays that skimmed r = 1.5 RS and escaped
+  ringGlow = captured ? 0.0 : exp(-pow((minR - 1.5 * RS) / 0.22, 2.0)) * 0.45;
+  return col;
+}
+
+void main(){
+  vec2 uv = (gl_FragCoord.xy - 0.5 * uRes) / uRes.y;
+  vec3 rd = normalize(uCamRight * uv.x + uCamUp * uv.y + uCamFwd * uFocal);
+
+  float glow;
+  vec3 col = trace(uCamPos, rd, glow);
+  col += vec3(1.0, 0.86, 0.72) * glow * 0.12;
+
+  col *= uExposure;
+  col = (col * (2.51 * col + 0.03)) / (col * (2.43 * col + 0.59) + 0.14); // ACES-ish
+  col = pow(clamp(col, 0.0, 1.0), vec3(1.0 / 2.2));
+
+  gl_FragColor = vec4(col, 1.0);
+}
+</script>
+
+<script>
+const cv = document.getElementById('c');
+const errBox = document.getElementById('err');
+const gl = cv.getContext('webgl', {antialias:false, alpha:false,
+                                   powerPreference:'high-performance'});
+
+function fail(msg){
+  errBox.style.display = 'grid';
+  errBox.textContent = msg;
+  throw new Error(msg);
+}
+if(!gl) fail('WebGL is not available in this browser.');
+
+function compile(type, src, label){
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src.trim());
+  gl.compileShader(s);
+  if(!gl.getShaderParameter(s, gl.COMPILE_STATUS))
+    fail(label + ' shader error:\n' + gl.getShaderInfoLog(s));
+  return s;
+}
+
+const prog = gl.createProgram();
+gl.attachShader(prog, compile(gl.VERTEX_SHADER,
+                 document.getElementById('vs').textContent, 'vertex'));
+gl.attachShader(prog, compile(gl.FRAGMENT_SHADER,
+                 document.getElementById('fs').textContent, 'fragment'));
+gl.linkProgram(prog);
+if(!gl.getProgramParameter(prog, gl.LINK_STATUS))
+  fail('Link error:\n' + gl.getProgramInfoLog(prog));
+gl.useProgram(prog);
+
+const buf = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 3,-1, -1,3]), gl.STATIC_DRAW);
+const aLoc = gl.getAttribLocation(prog, 'aPos');
+gl.enableVertexAttribArray(aLoc);
+gl.vertexAttribPointer(aLoc, 2, gl.FLOAT, false, 0, 0);
+
+const U = {};
+['uRes','uTime','uCamPos','uCamRight','uCamUp','uCamFwd','uFocal',
+ 'uDiskIn','uDiskOut','uTemp','uBeaming','uBright','uExposure','uEscape']
+ .forEach(n => U[n] = gl.getUniformLocation(prog, n));
+
+const nrm   = v => { const l = Math.hypot(v[0],v[1],v[2]) || 1;
+                     return [v[0]/l, v[1]/l, v[2]/l]; };
+const cross = (a,b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+
+// camera state: theta = azimuth, phi = elevation, dist in units of r_s
+let theta = 2.2, phi = 0.13, dist = 34, dragging = false, px = 0, py = 0;
+
+cv.addEventListener('pointerdown', e => {
+  dragging = true; px = e.clientX; py = e.clientY;
+  cv.setPointerCapture(e.pointerId);
+});
+cv.addEventListener('pointerup', () => { dragging = false; });
+cv.addEventListener('pointermove', e => {
+  if(!dragging) return;
+  theta -= (e.clientX - px) * 0.006;
+  phi = Math.max(-1.35, Math.min(1.35, phi + (e.clientY - py) * 0.004));
+  px = e.clientX; py = e.clientY;
+});
+cv.addEventListener('wheel', e => {
+  e.preventDefault();
+  dist = Math.max(8, Math.min(120, dist * Math.exp(e.deltaY * 0.0012)));
+}, {passive:false});
+
+// adaptive resolution so weaker GPUs stay interactive
+let scale = 1.0, avg = 16, last = performance.now();
+
+function frame(now){
+  const el = now - last; last = now;
+  avg = avg * 0.9 + Math.min(el, 80) * 0.1;
+  if(avg > 40 && scale > 0.5) scale = Math.max(0.5, scale * 0.94);
+  else if(avg < 22 && scale < 1.0) scale = Math.min(1.0, scale * 1.02);
+
+  const dpr = Math.min(window.devicePixelRatio || 1, 1.5) * scale;
+  const w = Math.max(1, Math.floor(cv.clientWidth  * dpr));
+  const h = Math.max(1, Math.floor(cv.clientHeight * dpr));
+  if(cv.width !== w || cv.height !== h){ cv.width = w; cv.height = h; }
+  gl.viewport(0, 0, w, h);
+
+  if(!dragging) theta += 0.0016;
+
+  const cp = Math.cos(phi), sp = Math.sin(phi);
+  const P = [dist * cp * Math.cos(theta), dist * sp, dist * cp * Math.sin(theta)];
+  const F = nrm([-P[0], -P[1], -P[2]]);          // look at the singularity
+  const R = nrm(cross(F, [0,1,0]));
+  const Uu = nrm(cross(R, F));
+
+  gl.uniform2f(U.uRes, w, h);
+  gl.uniform1f(U.uTime, now * 0.001);
+  gl.uniform3fv(U.uCamPos,   P);
+  gl.uniform3fv(U.uCamRight, R);
+  gl.uniform3fv(U.uCamUp,    Uu);
+  gl.uniform3fv(U.uCamFwd,   F);
+  gl.uniform1f(U.uFocal,    1.4);
+  gl.uniform1f(U.uDiskIn,   3.0);    // ISCO
+  gl.uniform1f(U.uDiskOut,  14.0);
+  gl.uniform1f(U.uTemp,     22000.0);
+  gl.uniform1f(U.uBeaming,  3.0);
+  gl.uniform1f(U.uBright,   1.1);
+  gl.uniform1f(U.uExposure, 1.15);
+  gl.uniform1f(U.uEscape,   dist * 1.6 + 20.0);
+
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
